@@ -1,0 +1,8 @@
+Django>=5.2,<5.3
+gunicorn
+joblib
+psycopg[binary]
+pytest
+pytest-django
+scikit-learn
+tzdata
