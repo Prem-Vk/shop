@@ -1,0 +1,176 @@
+# Shop — Freeze-the-Cart Checkout & Versioned Return-Risk ML Service
+
+A Django + PostgreSQL + scikit-learn backend service implementing transactional inventory-hold checkout with immutable payment snapshots (Part A) and a streaming order-history importer with a versioned, AUC-gated return-risk model (Part B).
+
+---
+
+## Architecture & Scope
+
+| Layer | Path | Responsibility |
+|---|---|---|
+| Project config | `config/` | Env-driven Django settings (`settings.py`), URL root, WSGI/ASGI entrypoints |
+| Data layer | `shop/models.py`, `shop/migrations/` | ORM models, DB `CHECK` constraints, partial unique indexes, idempotent catalogue seed |
+| Domain services | `shop/services/` | Transactions, ordered `select_for_update()` locking, cart/payment invariants, streaming import, prediction serving |
+| ML pipeline | `shop/ml/` | Pure feature extraction, deterministic logistic regression training, version-keyed model loader (zero HTTP coupling) |
+| HTTP layer | `shop/views.py`, `shop/urls.py` | Thin JSON request parsing/validation, single service call, domain error → HTTP status mapping |
+| CLI commands | `shop/management/commands/` | Thin wrappers (`import_history`, `train_return_model`) |
+| Demo UI | `shop/ui/` | Isolated zero-dependency HTML/CSS/JS panel calling the REST API |
+
+### Core Capabilities
+- **Part A — Freeze-the-Cart Checkout:** `CatalogueItem` (seeded with `lamp` @ `8000` cents / stock `5` and `bulb` @ `1200` cents / stock `5`), `Cart`, `CartLine`, `PaymentAttempt`, `Order`, and `OrderLine`. Uses PostgreSQL row-level locking in deterministic SKU order, a partial unique index limiting each cart to one `pending` attempt, a `OneToOneField` guaranteeing one `Order` per attempt, frozen JSON snapshots, idempotent completion replay, and fixed-timestamp hold expiry.
+- **Part B — Order History Import & Return-Risk ML:** Streaming, bounded-memory CSV import (`import_history`), versioned `LogisticRegression` training with an `--min-auc` activation gate (`train_return_model`), atomic `.joblib` artifact writes under `MODEL_ARTIFACTS_DIR`, zero-restart active model switching, and per-request `PredictionLog` persistence.
+
+---
+
+## Tech Stack
+
+- **Python:** `3.12` (`python:3.12-slim` in Docker)
+- **Framework:** Django `5.2.20` + Gunicorn `27.0.1`
+- **Database:** PostgreSQL `16` (`postgres:16-alpine`, driver `psycopg[binary] 3.3.9`)
+- **ML:** `scikit-learn 1.9.1`, `joblib 1.6.0`, `numpy 2.5.5`, `scipy 1.18.1`
+- **Testing:** `pytest 9.2.0`, `pytest-django 4.14.0`
+- **Dependency Locking:** `pip-tools` (`requirements.in` → pinned `requirements.txt`)
+
+---
+
+## Run with Docker (Recommended)
+
+Docker Compose starts:
+- **`db`:** `postgres:16-alpine` with a persistent `postgres_data` volume and `pg_isready` healthcheck.
+- **`web`:** Non-root `python:3.12-slim` container (`appuser`, UID/GID `10001`) waiting on `db` healthy, serving Gunicorn on port `8000`, and mounting the shared `model_artifacts:/app/artifacts` volume.
+
+### 1. Build and start services
+```bash
+docker compose up -d --build
+```
+
+> **Port 5432 already in use?** If local PostgreSQL is already running on `5432`, override the published host port (container-to-container still uses `db:5432`):
+> ```bash
+> POSTGRES_PORT=5433 docker compose up -d --build
+> ```
+
+### 2. Verify Django and run migrations
+```bash
+docker compose exec web python manage.py check
+docker compose exec web python manage.py migrate
+```
+`migrate` automatically runs `shop.0002_seed_catalogue` to seed `lamp` and `bulb` idempotently.
+
+### 3. Useful Docker commands
+```bash
+# View container status and logs
+docker compose ps
+docker compose logs -f web
+
+# Import order history & train return-risk model (Part B)
+docker compose exec web python manage.py import_history order_history.csv
+docker compose exec web python manage.py train_return_model --min-auc 0.60
+
+# Run Postgres test suite
+docker compose exec web pytest
+
+# Open psql against the Docker database
+docker compose exec db psql -U shop -d shop
+
+# Stop containers (keep volumes)
+docker compose down
+
+# Full clean reset (removes postgres_data and model_artifacts volumes)
+docker compose down -v
+```
+
+---
+
+## Local Laptop Setup (Without Docker for Django)
+
+`config/settings.py` loads `.env` automatically (without overriding exported shell variables) and defaults `POSTGRES_HOST=localhost` so local execution works against either a local PostgreSQL installation or a Dockerized `db` container (`docker compose up -d db`).
+
+### 1. Prerequisites
+- Python `3.12`
+- PostgreSQL `16+` running locally (or `docker compose up -d db`)
+
+### 2. Create virtualenv and install pinned dependencies
+```bash
+python3.12 -m venv venv
+source venv/bin/activate        # macOS / Linux
+# venv\Scripts\activate         # Windows
+
+pip install -r requirements.txt
+```
+
+### 3. Configure environment variables
+```bash
+cp .env.example .env
+```
+Edit `.env` if needed. Never commit `.env` (it is gitignored).
+
+| Variable | Default | Description |
+|---|---|---|
+| `DJANGO_SECRET_KEY` | *(required when `DEBUG=false`)* | Django signing secret; raises `ImproperlyConfigured` if missing with `DEBUG=false` |
+| `DEBUG` | `false` | Enables debug mode (`true` / `false`) |
+| `ALLOWED_HOSTS` | `localhost,127.0.0.1` | Comma-separated allowed hostnames |
+| `POSTGRES_DB` | `shop` | PostgreSQL database name |
+| `POSTGRES_USER` | `shop` | PostgreSQL user |
+| `POSTGRES_PASSWORD` | `""` | PostgreSQL password |
+| `POSTGRES_HOST` | `localhost` | PostgreSQL host (`db` inside Docker Compose) |
+| `POSTGRES_PORT` | `5432` | PostgreSQL port |
+| `MODEL_ARTIFACTS_DIR` | `./artifacts` | Directory for atomic `.joblib` model files (`/app/artifacts` in Docker) |
+
+### 4. Provision local PostgreSQL role & database
+Skip this step if you are pointing at `docker compose up -d db`. For a local PostgreSQL instance (e.g., Homebrew Postgres on macOS):
+
+```bash
+psql postgres -c "CREATE ROLE shop WITH LOGIN CREATEDB PASSWORD 'shop_dev_password';"
+psql postgres -c "CREATE DATABASE shop OWNER shop;"
+```
+*(Granting `CREATEDB` allows `pytest-django` to create and tear down the `test_shop` database.)*
+
+### 5. Run migrations and verify
+```bash
+python manage.py check
+python manage.py migrate
+```
+
+### 6. Start the server locally
+```bash
+# Development server (auto-reload)
+python manage.py runserver 0.0.0.0:8000
+
+# Production WSGI server (matches Dockerfile CMD)
+gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 2 --threads 4
+```
+
+### 7. Run tests locally
+```bash
+pytest
+```
+
+---
+
+## Managing Dependencies (`pip-tools`)
+
+Direct dependencies live in `requirements.in`; exact pinned versions live in `requirements.txt`.
+
+```bash
+pip install pip-tools
+
+# Recompile requirements.txt after editing requirements.in
+pip-compile --strip-extras -o requirements.txt requirements.in
+
+# Upgrade a single package
+pip-compile --strip-extras --upgrade-package Django -o requirements.txt requirements.in
+
+# Install updated lockfile and verify integrity
+pip install -r requirements.txt
+pip check
+```
+
+---
+
+## Time Spent
+
+- **Total:** *(author to record upon completing all tasks)*
+
+## AI Tools
+
+- **Tools used:** *(author to record — e.g., coding assistant used for scaffolding, schema/migrations, and docs; all commands, Postgres constraints, and test runs verified directly)*
