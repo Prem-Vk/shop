@@ -14,11 +14,25 @@ A Django + PostgreSQL + scikit-learn backend service implementing transactional 
 | ML pipeline | `shop/ml/` | Pure feature extraction, deterministic logistic regression training, version-keyed model loader (zero HTTP coupling) |
 | HTTP layer | `shop/views.py`, `shop/urls.py` | Thin JSON request parsing/validation, single service call, domain error → HTTP status mapping |
 | CLI commands | `shop/management/commands/` | Thin wrappers (`import_history`, `train_return_model`) |
-| Demo UI | `shop/ui/` | Isolated zero-dependency HTML/CSS/JS panel calling the REST API |
+| Tests & Docs | `tests/`, `DESIGN.md` | PostgreSQL integration/concurrency tests (`test_part_a.py`, `test_part_b.py`) and architecture rationale |
 
 ### Core Capabilities
 - **Part A — Freeze-the-Cart Checkout:** `CatalogueItem` (seeded with `lamp` @ `8000` cents / stock `5` and `bulb` @ `1200` cents / stock `5`), `Cart`, `CartLine`, `PaymentAttempt`, `Order`, and `OrderLine`. Uses PostgreSQL row-level locking in deterministic SKU order, a partial unique index limiting each cart to one `pending` attempt, a `OneToOneField` guaranteeing one `Order` per attempt, frozen JSON snapshots, idempotent completion replay, and fixed-timestamp hold expiry.
 - **Part B — Order History Import & Return-Risk ML:** Streaming, bounded-memory CSV import (`import_history`), versioned `LogisticRegression` training with an `--min-auc` activation gate (`train_return_model`), atomic `.joblib` artifact writes under `MODEL_ARTIFACTS_DIR`, zero-restart active model switching, and per-request `PredictionLog` persistence.
+
+See [`DESIGN.md`](DESIGN.md) for concurrency, webhook integration, monitoring, retraining, 100× scaling, and index design rationale.
+
+### HTTP API Endpoints
+All `/api/*` routes accept optional trailing slashes without redirects and return `{"error": "<code>"}` on error (`400`, `404`, `409`, `503`).
+
+- `POST /api/carts/` — Create cart (`201 {"id"}`)
+- `PUT /api/carts/<id>/lines/` — Upsert/remove cart line (`{"sku", "qty"}`, `qty: 0` deletes)
+- `GET /api/catalog/<sku>` — Fetch catalogue item & live stock
+- `POST /api/payments/begin/` — Reserve stock & freeze 15-minute payment snapshot (`{"cartId"}`)
+- `POST /api/payments/<attemptId>/complete/` — Finalize order from frozen snapshot (idempotent; ignores body)
+- `POST /api/payments/expire/` — Expire pending holds at fixed ISO-8601 UTC timestamp (`{"now"}`)
+- `GET /api/models/active` — Return active model version, timestamp, and holdout metrics
+- `POST /api/predictions/return-risk` — Score return probability (`{"email", "sku", "extraCode", "channel", "createdAt"}`) and write `PredictionLog`
 
 ---
 
@@ -131,7 +145,13 @@ python manage.py check
 python manage.py migrate
 ```
 
-### 6. Start the server locally
+### 6. Import order history & train the return-risk model
+```bash
+python manage.py import_history order_history.csv
+python manage.py train_return_model --min-auc 0.60
+```
+
+### 7. Start the server locally
 ```bash
 # Development server (auto-reload)
 python manage.py runserver 0.0.0.0:8000
@@ -140,11 +160,10 @@ python manage.py runserver 0.0.0.0:8000
 gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 2 --threads 4
 ```
 
-### 7. Run tests locally
+### 8. Run tests locally
 ```bash
 pytest
 ```
-
 ---
 
 ## Managing Dependencies (`pip-tools`)
