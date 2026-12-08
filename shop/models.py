@@ -157,3 +157,88 @@ class OrderLine(models.Model):
 
     def __str__(self) -> str:
         return f"OrderLine({self.order_id}, {self.sku} x{self.qty})"
+
+
+class HistoricalOrder(models.Model):
+    order_id = models.CharField(max_length=128, unique=True)
+    email = models.CharField(max_length=254)
+    sku = models.CharField(max_length=64)
+    extra_code = models.CharField(max_length=64, null=True, blank=True)
+    channel = models.CharField(max_length=32)
+    created_at = models.DateTimeField()
+    total_cents = models.IntegerField()
+    returned = models.BooleanField()
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["email", "created_at"],
+                name="hist_order_email_created_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(total_cents__gte=0),
+                name="historical_order_total_gte_0",
+            ),
+            models.CheckConstraint(
+                condition=Q(sku__in=["lamp", "stool"]),
+                name="historical_order_valid_sku",
+            ),
+            models.CheckConstraint(
+                condition=Q(channel__in=["web", "app", "store"]),
+                name="historical_order_valid_channel",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"HistoricalOrder({self.order_id})"
+
+
+class ModelVersion(models.Model):
+    version = models.CharField(max_length=64, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    metrics = models.JSONField()
+    artifact_path = models.CharField(max_length=512)
+    is_active = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["is_active"],
+                condition=Q(is_active=True),
+                name="model_version_single_active",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"ModelVersion({self.version}, active={self.is_active})"
+
+
+class PredictionLog(models.Model):
+    model_version = models.ForeignKey(
+        ModelVersion,
+        on_delete=models.PROTECT,
+        related_name="prediction_logs",
+    )
+    features = models.JSONField()
+    probability = models.FloatField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["model_version", "created_at"],
+                name="pred_log_ver_created_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(probability__gte=0.0, probability__lte=1.0),
+                name="prediction_log_prob_0_to_1",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"PredictionLog({self.model_version_id}, p={self.probability})"
