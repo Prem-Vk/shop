@@ -15,6 +15,7 @@ from django.views.decorators.http import require_GET, require_POST, require_http
 from shop.services.carts import create_cart, get_catalogue_item, upsert_cart_line
 from shop.services.errors import DomainError, InvalidCartError, InvalidRequestError
 from shop.services.payments import begin_payment, complete_payment, expire_holds
+from shop.services.predictions import get_active_model, predict_return_risk
 
 MAX_JSON_BODY_BYTES = 64 * 1024
 
@@ -163,3 +164,39 @@ def expire_holds_view(request: HttpRequest) -> JsonResponse:
     now_utc = _parse_iso_datetime(payload.get("now"), field_name="now")
     expired_count = expire_holds(now_utc)
     return JsonResponse({"expired": expired_count}, status=200)
+
+
+@csrf_exempt
+@require_GET
+@_handle_domain_errors
+def active_model_view(request: HttpRequest) -> JsonResponse:
+    model_version = get_active_model()
+    return JsonResponse(
+        {
+            "version": model_version.version,
+            "createdAt": model_version.created_at.astimezone(dt_timezone.utc).isoformat(),
+            "metrics": model_version.metrics,
+        },
+        status=200,
+    )
+
+
+@csrf_exempt
+@require_POST
+@_handle_domain_errors
+def predict_return_risk_view(request: HttpRequest) -> JsonResponse:
+    payload = _parse_json_object(request, error_cls=InvalidRequestError)
+    result = predict_return_risk(
+        email=payload.get("email"),
+        sku=payload.get("sku"),
+        extra_code=payload.get("extraCode"),
+        channel=payload.get("channel"),
+        created_at=payload.get("createdAt"),
+    )
+    return JsonResponse(
+        {
+            "probability": result.probability,
+            "modelVersion": result.model_version,
+        },
+        status=200,
+    )
