@@ -1,0 +1,376 @@
+"""PostgreSQL integration & concurrency tests for Part A (Freeze-the-Cart Checkout)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone as dt_timezone
+import json
+import threading
+import uuid
+
+from django.db import connections
+from django.test import Client
+import pytest
+
+from shop.models import CatalogueItem, Order, OrderLine, PaymentAttempt
+from shop.services.carts import create_cart, get_catalogue_item, upsert_cart_line
+from shop.services.errors import (
+    EmptyCartError,
+    HoldExpiredError,
+    InsufficientStockError,
+    InvalidCartError,
+    NotFoundError,
+)
+from shop.services.payments import begin_payment, complete_payment, expire_holds
+
+T0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=dt_timezone.utc)
+
+
+@pytest.mark.django_db
+def test_complete_uses_snapshot_not_live_cart():
+    """Worked sequence steps 1-3: order reflects frozen snapshot even after live mutations."""
+    cart = create_cart()
+    upsert_cart_line(cart.id, "lamp", 2)
+    upsert_cart_line(cart.id, "bulb", 1)
+
+    attempt = begin_payment(cart.id, now=T0)
+    assert attempt.status == PaymentAttempt.Status.PENDING
+    assert attempt.amount_cents == 2 * 8000 + 1 * 1200
+    assert attempt.hold_expires_at == T0 + timedelta(minutes=15)
+    assert attempt.snapshot == [
+        {"sku": "bulb", "name": "Spare bulb", "unitPriceCents": 1200, "qty": 1},
+        {"sku": "lamp", "name": "Maple lamp", "unitPriceCents": 8000, "qty": 2},
+    ]
+    assert get_catalogue_item("lamp").stock == 3
+    assert get_catalogue_item("bulb").stock == 4
+
+    # Mutate live cart AND catalogue pricing after the hold is created
+    upsert_cart_line(cart.id, "lamp", 5)
+    upsert_cart_line(cart.id, "bulb", 0)
+    upsert_cart_line(cart.id, "unknown-sku", 3)
+    CatalogueItem.objects.filter(sku="lamp").update(unit_price_cents=9999)
+
+    order = complete_payment(attempt.id)
+
+    attempt.refresh_from_db()
+    assert attempt.status == PaymentAttempt.Status.COMPLETED
+    assert order.attempt_id == attempt.id
+    assert order.amount_cents == 17200
+    assert [
+        (line.sku, line.name, line.unit_price_cents, line.qty)
+        for line in order.lines.order_by("sku")
+    ] == [
+        ("bulb", "Spare bulb", 1200, 1),
+        ("lamp", "Maple lamp", 8000, 2),
+    ]
+    # Stock remains decremented from the hold
+    assert get_catalogue_item("lamp").stock == 3
+    assert get_catalogue_item("bulb").stock == 4
+
+
+@pytest.mark.django_db
+def test_complete_payment_replay_returns_same_order():
+    """Worked sequence step 4: replaying complete_payment is idempotent with a single Order row."""
+    cart = create_cart()
+    upsert_cart_line(cart.id, "lamp", 1)
+    attempt = begin_payment(cart.id, now=T0)
+
+    first_order = complete_payment(attempt.id)
+    second_order = complete_payment(attempt.id)
+
+    assert second_order.id == first_order.id
+    assert Order.objects.filter(attempt=attempt).count() == 1
+    assert OrderLine.objects.filter(order=first_order).count() == 1
+
+
+@pytest.mark.django_db
+def test_expire_holds_restores_stock_and_rejects_late_completion():
+    """Worked sequence step 5: fixed-now expiry restocks items and blocks subsequent completion."""
+    # Also create a completed order to verify expire_holds never touches completed attempts
+    completed_cart = create_cart()
+    upsert_cart_line(completed_cart.id, "bulb", 1)
+    completed_attempt = begin_payment(completed_cart.id, now=T0)
+    complete_payment(completed_attempt.id)
+    assert get_catalogue_item("bulb").stock == 4
+
+    cart = create_cart()
+    upsert_cart_line(cart.id, "lamp", 2)
+    upsert_cart_line(cart.id, "bulb", 1)
+    pending_attempt = begin_payment(cart.id, now=T0)
+    assert get_catalogue_item("lamp").stock == 3
+    assert get_catalogue_item("bulb").stock == 3
+
+    # Just before the 15-minute boundary -> nothing expires
+    assert expire_holds(T0 + timedelta(minutes=14, seconds=59)) == 0
+    assert get_catalogue_item("lamp").stock == 3
+    assert get_catalogue_item("bulb").stock == 3
+
+    # At the exact expiry timestamp -> pending attempt expires and stock restores
+    assert expire_holds(T0 + timedelta(minutes=15)) == 1
+    assert get_catalogue_item("lamp").stock == 5
+    assert get_catalogue_item("bulb").stock == 4
+
+    pending_attempt.refresh_from_db()
+    completed_attempt.refresh_from_db()
+    assert pending_attempt.status == PaymentAttempt.Status.EXPIRED
+    assert completed_attempt.status == PaymentAttempt.Status.COMPLETED
+
+    # Re-running expiry does not double-restock
+    assert expire_holds(T0 + timedelta(minutes=30)) == 0
+    assert get_catalogue_item("lamp").stock == 5
+    assert get_catalogue_item("bulb").stock == 4
+
+    with pytest.raises(HoldExpiredError) as exc_info:
+        complete_payment(pending_attempt.id)
+    assert exc_info.value.code == "hold_expired"
+    assert exc_info.value.status_code == 409
+
+
+@pytest.mark.django_db(transaction=True, serialized_rollback=True)
+def test_concurrent_complete_payment_creates_single_order():
+    """Two threads with separate DB connections completing the same attempt produce one Order."""
+    cart = create_cart()
+    upsert_cart_line(cart.id, "lamp", 2)
+    upsert_cart_line(cart.id, "bulb", 1)
+    attempt = begin_payment(cart.id, now=T0)
+
+    barrier = threading.Barrier(2)
+    results: list[uuid.UUID] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        try:
+            # Ensure this thread opens its own independent PostgreSQL connection
+            connections.close_all()
+            barrier.wait(timeout=10)
+            order = complete_payment(attempt.id)
+            with lock:
+                results.append(order.id)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            with lock:
+                errors.append(exc)
+        finally:
+            connections.close_all()
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert errors == [], f"Unexpected thread errors: {errors!r}"
+    assert len(results) == 2
+    assert results[0] == results[1]
+    assert Order.objects.filter(attempt=attempt).count() == 1
+    assert OrderLine.objects.filter(order_id=results[0]).count() == 2
+
+
+@pytest.mark.django_db(transaction=True, serialized_rollback=True)
+def test_concurrent_begin_payment_takes_single_hold():
+    """Two threads calling begin_payment simultaneously on one cart take only one stock hold."""
+    cart = create_cart()
+    upsert_cart_line(cart.id, "lamp", 2)
+
+    barrier = threading.Barrier(2)
+    attempt_ids: list[uuid.UUID] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        try:
+            connections.close_all()
+            barrier.wait(timeout=10)
+            attempt = begin_payment(cart.id, now=T0)
+            with lock:
+                attempt_ids.append(attempt.id)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            with lock:
+                errors.append(exc)
+        finally:
+            connections.close_all()
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert errors == [], f"Unexpected thread errors: {errors!r}"
+    assert len(attempt_ids) == 2
+    assert attempt_ids[0] == attempt_ids[1]
+    assert PaymentAttempt.objects.filter(cart=cart, status=PaymentAttempt.Status.PENDING).count() == 1
+    assert get_catalogue_item("lamp").stock == 3
+
+
+@pytest.mark.django_db
+def test_insufficient_stock_leaves_stock_and_attempts_unchanged():
+    """Insufficient stock on any line rolls back cleanly without writing an attempt or changing stock."""
+    # Verify seeded rows survived serialized_rollback after transactional tests above
+    assert get_catalogue_item("lamp").stock == 5
+    assert get_catalogue_item("bulb").stock == 5
+
+    cart = create_cart()
+    upsert_cart_line(cart.id, "bulb", 2)  # sufficient
+    upsert_cart_line(cart.id, "lamp", 6)  # exceeds stock (5)
+
+    with pytest.raises(InsufficientStockError) as exc_info:
+        begin_payment(cart.id, now=T0)
+    assert exc_info.value.code == "insufficient_stock"
+    assert exc_info.value.status_code == 409
+
+    assert PaymentAttempt.objects.count() == 0
+    assert get_catalogue_item("bulb").stock == 5
+    assert get_catalogue_item("lamp").stock == 5
+
+
+@pytest.mark.django_db
+def test_second_begin_payment_while_pending_returns_existing_attempt():
+    """Calling begin_payment again while pending returns the same attempt with no second hold."""
+    cart = create_cart()
+    upsert_cart_line(cart.id, "lamp", 2)
+
+    first = begin_payment(cart.id, now=T0)
+    assert get_catalogue_item("lamp").stock == 3
+
+    # Even if cart lines change before the retry, the existing pending hold is returned intact
+    upsert_cart_line(cart.id, "lamp", 4)
+    second = begin_payment(cart.id, now=T0 + timedelta(minutes=5))
+
+    assert second.id == first.id
+    assert second.snapshot == first.snapshot
+    assert second.hold_expires_at == first.hold_expires_at
+    assert PaymentAttempt.objects.filter(cart=cart).count() == 1
+    assert get_catalogue_item("lamp").stock == 3
+
+
+@pytest.mark.django_db
+def test_part_a_http_api_contract_and_security():
+    """End-to-end HTTP verification covering routes, slash variants, headers, and error codes."""
+    client = Client(enforce_csrf_checks=True)
+
+    # Catalogue lookup (no trailing slash & with trailing slash)
+    resp = client.get("/api/catalog/lamp")
+    assert resp.status_code == 200
+    assert resp["X-Content-Type-Options"] == "nosniff"
+    assert resp["X-Frame-Options"] == "DENY"
+    assert resp.json() == {
+        "sku": "lamp",
+        "name": "Maple lamp",
+        "unitPriceCents": 8000,
+        "stock": 5,
+    }
+    assert client.get("/api/catalog/missing-sku").status_code == 404
+
+    # Create cart & upsert lines
+    cart_id = client.post("/api/carts/").json()["id"]
+    empty_resp = client.post(
+        "/api/payments/begin/",
+        data=json.dumps({"cartId": cart_id}),
+        content_type="application/json",
+    )
+    assert empty_resp.status_code == 400
+    assert empty_resp.json() == {"error": "empty_cart"}
+
+    # Boolean quantity trap & malformed payloads rejected with 400 invalid_cart
+    for bad_payload in (
+        json.dumps({"sku": "lamp", "qty": True}),
+        json.dumps({"sku": "lamp", "qty": False}),
+        json.dumps({"sku": "lamp", "qty": -1}),
+        json.dumps({"sku": "lamp", "qty": "2"}),
+        "{malformed",
+    ):
+        bad_resp = client.put(
+            f"/api/carts/{cart_id}/lines/",
+            data=bad_payload,
+            content_type="application/json",
+        )
+        assert bad_resp.status_code == 400
+        assert bad_resp.json() == {"error": "invalid_cart"}
+
+    # Unknown SKU stored in cart is rejected at begin_payment as 400 invalid_cart
+    client.put(
+        f"/api/carts/{cart_id}/lines/",
+        data=json.dumps({"sku": "nonexistent", "qty": 1}),
+        content_type="application/json",
+    )
+    bad_sku_begin = client.post(
+        "/api/payments/begin/",
+        data=json.dumps({"cartId": cart_id}),
+        content_type="application/json",
+    )
+    assert bad_sku_begin.status_code == 400
+    assert bad_sku_begin.json() == {"error": "invalid_cart"}
+
+    # Remove nonexistent SKU (qty: 0), add valid item, begin payment (ignoring client price)
+    client.put(
+        f"/api/carts/{cart_id}/lines",
+        data=json.dumps({"sku": "nonexistent", "qty": 0}),
+        content_type="application/json",
+    )
+    line_resp = client.put(
+        f"/api/carts/{cart_id}/lines/",
+        data=json.dumps({"sku": "lamp", "qty": 2}),
+        content_type="application/json",
+    )
+    assert line_resp.status_code == 200
+    assert line_resp.json() == {"id": cart_id, "lines": [{"sku": "lamp", "qty": 2}]}
+
+    begin_resp = client.post(
+        "/api/payments/begin",
+        data=json.dumps({"cartId": cart_id, "amountCents": 1}),
+        content_type="application/json",
+    )
+    assert begin_resp.status_code == 200
+    attempt_data = begin_resp.json()
+    assert attempt_data["amountCents"] == 16000
+    assert attempt_data["status"] == "pending"
+
+    # Complete explicitly ignores any body (including non-JSON garbage)
+    complete_resp = client.post(
+        f"/api/payments/{attempt_data['id']}/complete/",
+        data=b"not-json-at-all",
+        content_type="application/json",
+    )
+    assert complete_resp.status_code == 200
+    order_data = complete_resp.json()
+    assert order_data["attemptId"] == attempt_data["id"]
+    assert order_data["amountCents"] == 16000
+
+    # Expire endpoint returns expired count and rejects naive timestamps
+    assert (
+        client.post(
+            "/api/payments/expire/",
+            data=json.dumps({"now": "2099-01-01T00:00:00"}),
+            content_type="application/json",
+        ).status_code
+        == 400
+    )
+    exp_resp = client.post(
+        "/api/payments/expire/",
+        data=json.dumps({"now": "2099-01-01T00:00:00+00:00"}),
+        content_type="application/json",
+    )
+    assert exp_resp.status_code == 200
+    assert exp_resp.json() == {"expired": 0}
+
+
+@pytest.mark.django_db
+def test_service_validation_errors():
+    """Verify domain error types for empty cart, invalid cart SKU, and missing resources."""
+    cart = create_cart()
+    with pytest.raises(EmptyCartError):
+        begin_payment(cart.id, now=T0)
+
+    upsert_cart_line(cart.id, "ghost", 1)
+    with pytest.raises(InvalidCartError):
+        begin_payment(cart.id, now=T0)
+
+    with pytest.raises(NotFoundError):
+        begin_payment(uuid.uuid4(), now=T0)
+
+    with pytest.raises(NotFoundError):
+        complete_payment(uuid.uuid4())
