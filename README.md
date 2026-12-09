@@ -188,8 +188,15 @@ pip check
 
 ## Time Spent
 
-- **Total:** *(author to record upon completing all tasks)*
+- **Total:** ~6.5 hours active engineering across two sessions:
+  - ~5 hours: scaffold, Docker/Postgres setup, Part A checkout & concurrency tests, Part B streaming import & ML serving, `DESIGN.md` / `README.md`.
+  - ~1.5 hours: code review, edge-case bug fixes, and production hardening (DB timeouts, logging, batched expiry, streaming training, versioned `Pipeline` bundles).
 
 ## AI Tools
 
-- **Tools used:** *(author to record — e.g., coding assistant used for scaffolding, schema/migrations, and docs; all commands, Postgres constraints, and test runs verified directly)*
+- **Tools used:**
+  - Opencode (code generation and logic checks)
+  - Antigravity (code generation and logic checks)
+  - z.ai chat (suggestions and review)
+- **One place I disagreed with the AI output and why:**
+  - The initial `train_return_model` implementation loaded the entire `HistoricalOrder` table into Python (`list(HistoricalOrder.objects.order_by("order_id"))`), persisted a bare `LogisticRegression` object without a `Pipeline`, feature schema, or library versions, and relied on `SELECT ... FOR UPDATE WHERE is_active = TRUE` to serialize model activation. I disagreed because: (1) loading all ORM objects into RAM directly contradicts the 50M-row streaming architecture; (2) a bare pickle without schema/version checks risks silent feature-order or sklearn-upgrade skew; and (3) `SELECT ... FOR UPDATE` locks zero rows on an empty table, causing two concurrent first-ever trainings to crash on the `model_version_single_active` partial unique index. I pushed to replace this with a PostgreSQL window function (`RANGE` frame) streamed over a server-side cursor + out-of-core `Pipeline` (`StandardScaler` + `SGDClassifier`) above `max_in_memory_rows`, a versioned `Pipeline` artifact bundle validated in `loader.py`, and a PostgreSQL transaction-scoped advisory lock (`pg_advisory_xact_lock`). During the same review pass we also fixed repeated checkout of completed carts (`payment_attempt_one_completed_per_cart`), blank `order_id` and non-ASCII/`+` `total_cents` parsing, unbounded `expire_holds()` transactions, missing `lock_timeout`/`statement_timeout`, and `DEBUG=false` 500 logging.
