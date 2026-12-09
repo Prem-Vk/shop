@@ -52,24 +52,38 @@ All `/api/*` routes accept optional trailing slashes without redirects and retur
 
 Docker Compose starts:
 - **`db`:** `postgres:16-alpine` with a persistent `postgres_data` volume and `pg_isready` healthcheck.
-- **`web`:** Non-root `python:3.12-slim` container (`appuser`, UID/GID `10001`) waiting on `db` healthy, serving Gunicorn on port `8000`, and mounting the shared `model_artifacts:/app/artifacts` volume.
+- **`migrate`:** One-shot container (`restart: "no"`) that runs `python manage.py migrate --noinput` once `db` is healthy (including `shop.0002_seed_catalogue` to seed `lamp` and `bulb` idempotently).
+- **`web`:** Non-root `python:3.12-slim` container (`appuser`, UID/GID `10001`) waiting on `migrate` to succeed (`service_completed_successfully`), serving Gunicorn on port `8000`, and mounting the shared `model_artifacts:/app/artifacts` volume (used for `.joblib` artifacts and `rejects.csv`).
 
-### 1. Build and start services
+### 1. Build, migrate start services
 ```bash
 docker compose up -d --build
 ```
+
+
+#### 1.1 Basic docker compose commands
+```bash
+docker compose down -v
+docker compose up -d --build                               # port 5432 busy? POSTGRES_PORT=5433 docker compose up -d --build
+docker compose ps                                          # db: healthy, web: Up
+docker compose exec web python manage.py showmigrations    # applies 0001-0004, seeds lamp + bulb
+docker compose exec web python manage.py check             # System check identified no issues
+docker compose exec web id                                 # uid=10001(appuser): not root
+docker compose logs --tail=20 web                          # Gunicorn "Booting worker" lines, no tracebacks
+```
+
+Migrations and catalogue seeding run automatically via the one-shot `migrate` service before `web` starts.
 
 > **Port 5432 already in use?** If local PostgreSQL is already running on `5432`, override the published host port (container-to-container still uses `db:5432`):
 > ```bash
 > POSTGRES_PORT=5433 docker compose up -d --build
 > ```
 
-### 2. Verify Django and run migrations
+### 2. Verify Django
 ```bash
 docker compose exec web python manage.py check
-docker compose exec web python manage.py migrate
 ```
-`migrate` automatically runs `shop.0002_seed_catalogue` to seed `lamp` and `bulb` idempotently.
+*(Re-running `docker compose exec web python manage.py migrate` manually is also safe and idempotent.)*
 
 ### 3. Useful Docker commands
 ```bash
