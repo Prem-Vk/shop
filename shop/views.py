@@ -8,21 +8,24 @@ import json
 from typing import Callable
 
 from django.core.exceptions import RequestDataTooBig
-from django.http import HttpRequest, JsonResponse
+from django.http import FileResponse, HttpRequest, HttpResponseBase, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
 from shop.services.carts import create_cart, get_catalogue_item, upsert_cart_line
 from shop.services.errors import DomainError, InvalidCartError, InvalidRequestError
+from shop.services.history_import import open_rejects_csv
 from shop.services.payments import begin_payment, complete_payment, expire_holds
 from shop.services.predictions import get_active_model, predict_return_risk
 
 MAX_JSON_BODY_BYTES = 64 * 1024
 
 
-def _handle_domain_errors(view_fn: Callable[..., JsonResponse]) -> Callable[..., JsonResponse]:
+def _handle_domain_errors(
+    view_fn: Callable[..., HttpResponseBase],
+) -> Callable[..., HttpResponseBase]:
     @wraps(view_fn)
-    def wrapper(request: HttpRequest, *args, **kwargs) -> JsonResponse:
+    def wrapper(request: HttpRequest, *args, **kwargs) -> HttpResponseBase:
         try:
             return view_fn(request, *args, **kwargs)
         except DomainError as exc:
@@ -199,4 +202,17 @@ def predict_return_risk_view(request: HttpRequest) -> JsonResponse:
             "modelVersion": result.model_version,
         },
         status=200,
+    )
+
+
+@csrf_exempt
+@require_GET
+@_handle_domain_errors
+def download_rejects_csv_view(request: HttpRequest) -> HttpResponseBase:
+    fh = open_rejects_csv()
+    return FileResponse(
+        fh,
+        as_attachment=True,
+        filename="rejects.csv",
+        content_type="text/csv; charset=utf-8",
     )

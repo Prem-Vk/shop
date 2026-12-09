@@ -18,8 +18,8 @@ class Command(BaseCommand):
         parser.add_argument(
             "--rejects",
             type=str,
-            default="rejects.csv",
-            help="Destination path for rejected rows CSV (default: rejects.csv).",
+            default=None,
+            help="Destination path for rejected rows CSV (default: settings.REJECTS_CSV_PATH).",
         )
         parser.add_argument(
             "--batch-size",
@@ -30,7 +30,8 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options) -> None:
         csv_path = Path(options["csv_path"])
-        rejects_path = Path(options["rejects"])
+        rejects_opt = options["rejects"]
+        rejects_path = Path(rejects_opt) if rejects_opt is not None else None
         batch_size = options["batch_size"]
 
         try:

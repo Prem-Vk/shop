@@ -145,6 +145,11 @@ MODEL_ARTIFACTS_DIR = Path(
     os.environ.get("MODEL_ARTIFACTS_DIR", str(BASE_DIR / "artifacts"))
 ).resolve()
 
+# History import rejects CSV path (Docker Compose overrides to /app/artifacts/rejects.csv)
+REJECTS_CSV_PATH = Path(
+    os.environ.get("REJECTS_CSV_PATH", str(BASE_DIR / "rejects.csv"))
+).resolve()
+
 # Structured console/stderr logging (ensures unhandled 500s are always logged when DEBUG=False)
 DJANGO_LOG_LEVEL = os.environ.get("DJANGO_LOG_LEVEL", "INFO").upper()
 LOGGING = {

@@ -33,6 +33,7 @@ All `/api/*` routes accept optional trailing slashes without redirects and retur
 - `POST /api/payments/expire/` — Expire pending holds at fixed ISO-8601 UTC timestamp (`{"now"}`)
 - `GET /api/models/active` — Return active model version, timestamp, and holdout metrics
 - `POST /api/predictions/return-risk` — Score return probability (`{"email", "sku", "extraCode", "channel", "createdAt"}`) and write `PredictionLog`
+- `GET /api/history/rejects` — Download latest `rejects.csv` as an attachment (`404 {"error": "not_found"}` if none generated yet)
 
 ---
 

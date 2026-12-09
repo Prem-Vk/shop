@@ -6,16 +6,18 @@ from collections import Counter
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone as dt_timezone
+import os
 from pathlib import Path
 import re
 import sqlite3
 import tempfile
-from typing import Mapping
+from typing import BinaryIO, Mapping
 
+from django.conf import settings
 from django.db import transaction
 
 from shop.models import HistoricalOrder
-
+from shop.services.errors import NotFoundError
 ASCII_UINT_RE = re.compile(r"\A[0-9]+\Z", re.ASCII)
 # Read from the model so the import check can never drift from the varchar(N) column.
 MAX_ORDER_ID_LENGTH = HistoricalOrder._meta.get_field("order_id").max_length
@@ -209,31 +211,70 @@ def _flush_batch(batch: list[HistoricalOrder]) -> tuple[int, int]:
     return created_count, skipped_count
 
 
+def _resolve_safe_rejects_path(rejects_path: Path | str | None = None) -> Path:
+    """Resolve rejects CSV path and verify it stays within MODEL_ARTIFACTS_DIR or BASE_DIR."""
+    target = Path(rejects_path) if rejects_path is not None else Path(settings.REJECTS_CSV_PATH)
+    resolved = target.resolve()
+    allowed_roots = (
+        Path(settings.MODEL_ARTIFACTS_DIR).resolve(),
+        Path(settings.BASE_DIR).resolve(),
+    )
+    if not any(resolved.is_relative_to(root) and resolved != root for root in allowed_roots):
+        raise NotFoundError("Rejects CSV not found.")
+    return resolved
+
+
+def open_rejects_csv(*, rejects_path: Path | str | None = None) -> BinaryIO:
+    """Open the latest rejects.csv safely for streaming download, or raise NotFoundError (404)."""
+    resolved = _resolve_safe_rejects_path(rejects_path)
+    if not resolved.is_file():
+        raise NotFoundError("Rejects CSV not found.")
+    return resolved.open("rb")
+
+
 def import_order_history(
     csv_path: Path | str,
     *,
-    rejects_path: Path | str = Path("rejects.csv"),
+    rejects_path: Path | str | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
 ) -> ImportSummary:
-    """Stream-import a historical orders CSV into PostgreSQL in bounded memory."""
+    """Stream-import a historical orders CSV into PostgreSQL in bounded memory.
+
+    Writes rejected rows to a temp file in the destination directory and atomically
+    replaces rejects.csv on completion so existing files are cleanly overridden without
+    exposing partial writes to concurrent readers.
+    """
     source = Path(csv_path)
     if not source.is_file():
         raise FileNotFoundError(f"CSV file not found: {source}")
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1.")
 
-    rejects_file = Path(rejects_path)
+    rejects_file = (
+        Path(rejects_path)
+        if rejects_path is not None
+        else Path(settings.REJECTS_CSV_PATH)
+    ).resolve()
+    rejects_file.parent.mkdir(parents=True, exist_ok=True)
+
     created_total = 0
     skipped_total = 0
     rejected_counts: Counter[str] = Counter()
     batch: list[HistoricalOrder] = []
+
+    tmp_fd, tmp_rejects_name = tempfile.mkstemp(
+        dir=str(rejects_file.parent),
+        prefix=".rejects_",
+        suffix=".tmp",
+    )
+    tmp_rejects_path = Path(tmp_rejects_name)
 
     with tempfile.TemporaryDirectory(prefix="shop_history_import_") as tmp_dir:
         tracker = _OnDiskOrderIdTracker(Path(tmp_dir))
         try:
             with (
                 source.open("r", encoding="utf-8-sig", newline="") as in_fh,
-                rejects_file.open("w", encoding="utf-8", newline="") as rej_fh,
+                os.fdopen(tmp_fd, "w", encoding="utf-8", newline="") as rej_fh,
             ):
                 reader = csv.DictReader(in_fh)
                 if not reader.fieldnames:
@@ -270,6 +311,17 @@ def import_order_history(
                     created_total += c_inc
                     skipped_total += s_inc
                     batch.clear()
+
+                rej_fh.flush()
+                os.fsync(rej_fh.fileno())
+
+            os.replace(tmp_rejects_path, rejects_file)
+        except BaseException:
+            try:
+                tmp_rejects_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         finally:
             tracker.close()
 

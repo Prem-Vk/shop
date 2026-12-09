@@ -41,4 +41,9 @@ urlpatterns = [
         views.predict_return_risk_view,
         name="api-predictions-return-risk",
     ),
+    re_path(
+        r"^api/history/rejects/?$",
+        views.download_rejects_csv_view,
+        name="api-history-rejects",
+    ),
 ]

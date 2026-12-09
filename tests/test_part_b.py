@@ -556,3 +556,57 @@ def test_streaming_training_and_pipeline_bundle_metadata_validation(tmp_path: Pa
         mv = ModelVersion(version=f"v-{slug}", metrics={}, artifact_path=str(bad_path), is_active=False)
         with pytest.raises(ModelLoadError):
             load_model_for_version(mv, artifacts_dir=artifacts_dir)
+
+
+@pytest.mark.django_db
+def test_rejects_csv_download_endpoint_overwrite_and_path_safety(tmp_path: Path, settings):
+    """GET /api/history/rejects streams rejects.csv, reflects atomic overwrites, and blocks traversal."""
+    rejects_file = settings.MODEL_ARTIFACTS_DIR / "rejects.csv"
+    settings.REJECTS_CSV_PATH = rejects_file
+    client = Client(enforce_csrf_checks=True)
+
+    # 1. Missing file -> 404 not_found
+    missing_resp = client.get("/api/history/rejects")
+    assert missing_resp.status_code == 404
+    assert missing_resp.json() == {"error": "not_found"}
+
+    # 2. Import writes rejects.csv to REJECTS_CSV_PATH; endpoint streams exact CSV
+    call_command("import_history", str(ORDER_HISTORY_CSV), stdout=StringIO())
+    assert rejects_file.is_file()
+
+    resp1 = client.get("/api/history/rejects")
+    assert resp1.status_code == 200
+    assert resp1["Content-Type"] == "text/csv; charset=utf-8"
+    assert 'filename="rejects.csv"' in resp1["Content-Disposition"]
+    assert resp1["X-Content-Type-Options"] == "nosniff"
+    body1 = b"".join(resp1.streaming_content).decode("utf-8")
+    rows1 = list(csv.DictReader(StringIO(body1)))
+    assert len(rows1) == 11
+
+    # Trailing slash also works without redirect
+    resp1_slash = client.get("/api/history/rejects/")
+    assert resp1_slash.status_code == 200
+    b"".join(resp1_slash.streaming_content)
+
+    # 3. Re-running import with a different CSV atomically overrides existing rejects.csv
+    second_csv = tmp_path / "second.csv"
+    second_csv.write_text(
+        "order_id,email,sku,extra_code,channel,created_at,total_cents,returned\n"
+        "Z1,bad-email,lamp,,web,2026-06-01T12:00:00Z,8000,0\n",
+        encoding="utf-8",
+    )
+    call_command("import_history", str(second_csv), stdout=StringIO())
+
+    resp2 = client.get("/api/history/rejects")
+    assert resp2.status_code == 200
+    body2 = b"".join(resp2.streaming_content).decode("utf-8")
+    rows2 = list(csv.DictReader(StringIO(body2)))
+    assert len(rows2) == 1
+    assert rows2[0]["order_id"] == "Z1"
+    assert rows2[0]["reason"] == "invalid_email"
+
+    # 4. Path outside allowed roots is rejected with 404
+    settings.REJECTS_CSV_PATH = Path("/etc/passwd")
+    escape_resp = client.get("/api/history/rejects")
+    assert escape_resp.status_code == 404
+    assert escape_resp.json() == {"error": "not_found"}
