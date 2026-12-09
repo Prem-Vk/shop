@@ -66,6 +66,11 @@ class HoldExpiredError(DomainError):
     status_code = 409
 
 
+class CartAlreadyCompletedError(DomainError):
+    code = "cart_already_completed"
+    status_code = 409
+
+
 class ModelNotTrainedError(DomainError):
     code = "model_not_trained"
     status_code = 503

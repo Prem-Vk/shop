@@ -88,6 +88,11 @@ class PaymentAttempt(models.Model):
                 condition=Q(status="pending"),
                 name="payment_attempt_one_pending_per_cart",
             ),
+            models.UniqueConstraint(
+                fields=["cart"],
+                condition=Q(status="completed"),
+                name="payment_attempt_one_completed_per_cart",
+            ),
             models.CheckConstraint(
                 condition=Q(status__in=["pending", "completed", "expired"]),
                 name="payment_attempt_valid_status",
@@ -177,6 +182,10 @@ class HistoricalOrder(models.Model):
             ),
         ]
         constraints = [
+            models.CheckConstraint(
+                condition=~Q(order_id=""),
+                name="historical_order_order_id_non_empty",
+            ),
             models.CheckConstraint(
                 condition=Q(total_cents__gte=0),
                 name="historical_order_total_gte_0",

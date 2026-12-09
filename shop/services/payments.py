@@ -13,6 +13,7 @@ from django.utils import timezone
 from shop.models import Cart, CartLine, CatalogueItem, Order, OrderLine, PaymentAttempt
 from shop.services.carts import parse_uuid
 from shop.services.errors import (
+    CartAlreadyCompletedError,
     EmptyCartError,
     HoldExpiredError,
     InsufficientStockError,
@@ -54,14 +55,22 @@ def begin_payment(
         if cart is None:
             raise NotFoundError("Cart not found.")
 
-        existing_pending = (
+        active_attempts = list(
             PaymentAttempt.objects.select_for_update()
-            .filter(cart=cart, status=PaymentAttempt.Status.PENDING)
-            .first()
+            .filter(
+                cart=cart,
+                status__in=[
+                    PaymentAttempt.Status.PENDING,
+                    PaymentAttempt.Status.COMPLETED,
+                ],
+            )
+            .order_by("id")
         )
-        if existing_pending is not None:
-            return existing_pending
-
+        for attempt in active_attempts:
+            if attempt.status == PaymentAttempt.Status.COMPLETED:
+                raise CartAlreadyCompletedError("Cart has already been checked out.")
+        if active_attempts:
+            return active_attempts[0]
         cart_lines = list(CartLine.objects.filter(cart=cart).order_by("sku"))
         if not cart_lines:
             raise EmptyCartError("Cart is empty.")

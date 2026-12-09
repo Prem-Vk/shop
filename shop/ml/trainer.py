@@ -12,7 +12,7 @@ import tempfile
 import uuid
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 import joblib
 import numpy as np
@@ -29,6 +29,7 @@ from shop.models import HistoricalOrder, ModelVersion
 
 DEFAULT_MIN_AUC = 0.60
 SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+MODEL_ACTIVATION_ADVISORY_LOCK_KEY = 710421001
 
 
 class TrainingError(Exception):
@@ -173,13 +174,18 @@ def train_return_model(
     should_activate = holdout_auc >= threshold
 
     with transaction.atomic():
+        # Serialize activation even when no active row exists yet (empty table / first-ever trainings).
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(%s)",
+                [MODEL_ACTIVATION_ADVISORY_LOCK_KEY],
+            )
+
         previous_active = (
-            ModelVersion.objects.select_for_update()
-            .filter(is_active=True)
+            ModelVersion.objects.filter(is_active=True)
             .first()
         )
         previous_active_version = previous_active.version if previous_active else None
-
         if should_activate:
             if previous_active is not None:
                 ModelVersion.objects.filter(is_active=True).update(is_active=False)

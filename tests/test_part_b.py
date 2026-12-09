@@ -8,9 +8,11 @@ from datetime import datetime, timedelta, timezone as dt_timezone
 from io import StringIO
 import json
 from pathlib import Path
+import threading
 
 from django.conf import settings
 from django.core.management import CommandError, call_command
+from django.db import IntegrityError, connections, transaction
 from django.test import Client
 import pytest
 
@@ -21,8 +23,9 @@ from shop.ml.features import (
     count_prior_orders_for_email,
 )
 from shop.ml.loader import ModelLoadError, clear_model_cache, load_model_for_version
+from shop.ml.trainer import train_return_model
 from shop.models import HistoricalOrder, ModelVersion, PredictionLog
-from shop.services.history_import import import_order_history
+from shop.services.history_import import MAX_ORDER_ID_LENGTH, import_order_history
 
 ORDER_HISTORY_CSV = Path(settings.BASE_DIR) / "order_history.csv"
 
@@ -373,3 +376,102 @@ def test_prediction_api_errors_and_loader_path_safety():
     )
     with pytest.raises(ModelLoadError):
         load_model_for_version(unsafe_mv)
+
+
+@pytest.mark.django_db
+def test_import_history_rejects_invalid_order_ids_nul_bytes_and_loose_totals(tmp_path: Path):
+    """Blank, over-long, or NUL-containing order_ids and NUL emails are rejected cleanly (no crash);
+    total_cents rejects Unicode digits, '+8000', and '8_000'."""
+    csv_path = tmp_path / "edge_cases.csv"
+    rejects_path = tmp_path / "rejects.csv"
+    too_long_id = "X" * (MAX_ORDER_ID_LENGTH + 1)
+    max_length_id = "Y" * MAX_ORDER_ID_LENGTH
+    csv_path.write_text(
+        "order_id,email,sku,extra_code,channel,created_at,total_cents,returned\n"
+        ",a@example.com,lamp,,web,2026-06-01T12:00:00Z,8000,0\n"
+        # Second blank must be invalid_order_id, not duplicate_order_id
+        "   ,b@example.com,lamp,,web,2026-06-01T12:00:00Z,8000,0\n"
+        f"{too_long_id},c@example.com,lamp,,web,2026-06-01T12:00:00Z,8000,0\n"
+        "N\x00UL,d@example.com,lamp,,web,2026-06-01T12:00:00Z,8000,0\n"
+        "N2,nul\x00@example.com,lamp,,web,2026-06-01T12:00:00Z,8000,0\n"
+        "U1,e@example.com,lamp,,web,2026-06-01T12:00:00Z,８０００,0\n"
+        "U2,f@example.com,lamp,,web,2026-06-01T12:00:00Z,+8000,0\n"
+        "U3,g@example.com,lamp,,web,2026-06-01T12:00:00Z,8_000,0\n"
+        f"{max_length_id},h@example.com,lamp,,web,2026-06-01T12:00:00Z,8000,0\n"
+        "OK1,i@example.com,lamp,,web,2026-06-01T12:00:00Z,8000,0\n",
+        encoding="utf-8",
+    )
+    expected_rejected = {
+        "invalid_order_id": 4,
+        "invalid_email": 1,
+        "bad_total": 3,
+    }
+
+    summary = import_order_history(csv_path, rejects_path=rejects_path)
+    assert summary.to_dict() == {
+        "created": 2,
+        "skippedExisting": 0,
+        "rejected": expected_rejected,
+    }
+    assert set(HistoricalOrder.objects.values_list("order_id", flat=True)) == {
+        "OK1",
+        max_length_id,
+    }
+
+    with rejects_path.open("r", encoding="utf-8", newline="") as fh:
+        reasons = [row["reason"] for row in csv.DictReader(fh)]
+    assert {reason: reasons.count(reason) for reason in set(reasons)} == expected_rejected
+
+    # DB check constraint also blocks empty order_id directly
+    with pytest.raises(IntegrityError):
+        with transaction.atomic():
+            HistoricalOrder.objects.create(
+                order_id="",
+                email="x@example.com",
+                sku="lamp",
+                extra_code=None,
+                channel="web",
+                created_at=datetime(2026, 6, 1, 12, 0, 0, tzinfo=dt_timezone.utc),
+                total_cents=8000,
+                returned=False,
+            )
+
+
+@pytest.mark.django_db(transaction=True, serialized_rollback=True)
+def test_concurrent_first_ever_trainings_serialize_without_crashing(tmp_path: Path):
+    """Two concurrent first-ever trainings on an empty ModelVersion table both succeed cleanly."""
+    import_order_history(ORDER_HISTORY_CSV, rejects_path=tmp_path / "rej.csv")
+    assert ModelVersion.objects.count() == 0
+
+    artifacts_dir = tmp_path / "artifacts"
+    barrier = threading.Barrier(2)
+    versions: list[str] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        try:
+            connections.close_all()
+            barrier.wait(timeout=10)
+            result = train_return_model(min_auc=0.60, artifacts_dir=artifacts_dir)
+            with lock:
+                versions.append(result.model_version.version)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            with lock:
+                errors.append(exc)
+        finally:
+            connections.close_all()
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=20)
+    t2.join(timeout=20)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert errors == [], f"Unexpected concurrent training errors: {errors!r}"
+    assert len(versions) == 2
+    assert versions[0] != versions[1]
+    assert ModelVersion.objects.count() == 2
+    assert ModelVersion.objects.filter(is_active=True).count() == 1

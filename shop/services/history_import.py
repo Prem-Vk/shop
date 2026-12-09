@@ -7,6 +7,7 @@ import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone as dt_timezone
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 from typing import Mapping
@@ -14,6 +15,10 @@ from typing import Mapping
 from django.db import transaction
 
 from shop.models import HistoricalOrder
+
+ASCII_UINT_RE = re.compile(r"\A[0-9]+\Z", re.ASCII)
+# Read from the model so the import check can never drift from the varchar(N) column.
+MAX_ORDER_ID_LENGTH = HistoricalOrder._meta.get_field("order_id").max_length
 
 SKU_PRICES_CENTS: dict[str, int] = {
     "lamp": 8000,
@@ -88,6 +93,9 @@ class _OnDiskOrderIdTracker:
 def _is_valid_email(normalized_email: str) -> bool:
     if not normalized_email or len(normalized_email) > 254:
         return False
+    # PostgreSQL text columns cannot store NUL (0x00); reject instead of crashing bulk_create.
+    if "\x00" in normalized_email:
+        return False
     if any(ch.isspace() for ch in normalized_email):
         return False
     if normalized_email.count("@") != 1:
@@ -100,16 +108,20 @@ def _validate_and_build_order(
     row: Mapping[str, str | None],
     seen_tracker: _OnDiskOrderIdTracker,
 ) -> tuple[HistoricalOrder | None, str | None]:
-    """Validate a CSV row in the exact spec-defined order.
+    """Validate a CSV row: check 0 (`invalid_order_id`), then the 8 spec-defined checks in order.
 
     Returns `(HistoricalOrder, None)` on success or `(None, reason)` on first failed check.
     """
     order_id = (row.get("order_id") or "").strip()
 
+    # 0. invalid_order_id: blank, longer than the column, or containing NUL (unstorable in
+    #    PostgreSQL text). Runs before the duplicate tracker so invalid IDs are never marked seen.
+    if not order_id or len(order_id) > MAX_ORDER_ID_LENGTH or "\x00" in order_id:
+        return None, "invalid_order_id"
+
     # 1. duplicate_order_id (checked on trimmed order_id across earlier lines in this file)
     if not seen_tracker.mark_seen(order_id):
         return None, "duplicate_order_id"
-
     # 2. invalid_email
     email = (row.get("email") or "").strip().lower()
     if not _is_valid_email(email):
@@ -131,12 +143,9 @@ def _validate_and_build_order(
         EXTRA_CUSHION_PRICE_CENTS if extra_code == "cushion" else 0
     )
     total_raw = (row.get("total_cents") or "").strip()
-    if "_" in total_raw:
+    if not ASCII_UINT_RE.fullmatch(total_raw):
         return None, "bad_total"
-    try:
-        total_cents = int(total_raw)
-    except ValueError:
-        return None, "bad_total"
+    total_cents = int(total_raw)
     if total_cents != expected_total:
         return None, "bad_total"
 

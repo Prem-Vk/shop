@@ -67,3 +67,12 @@ Checkout invariants are enforced jointly by PostgreSQL row locks, transactions, 
 | `hist_order_email_created_idx` | `(email, created_at)` | Composite B-tree range scan for `HistoricalOrder.objects.filter(email=email, created_at__lt=created_at_utc).count()` |
 | `model_version_single_active` | `UNIQUE (is_active) WHERE is_active` | Enforces at most one active `ModelVersion`; O(1) lookup for `GET /api/models/active` and prediction serving |
 | `pred_log_ver_created_idx` | `(model_version_id, created_at)` | Time-windowed drift and monitoring aggregations per deployed model version |
+
+---
+
+## 7. Import Validation & `order_id` Handling
+
+- **Normalization:** `order_id` is trimmed (`strip()`) but stays case-sensitive (`H0008` ≠ `h0008`).
+- **Check 0 — `invalid_order_id` (extension beyond the spec's 8 reasons):** rejects an `order_id` that is blank after trimming, longer than the `varchar(128)` column (length read from the model field, so the two cannot drift), or contains NUL (`0x00`, which PostgreSQL text cannot store). It runs **before** the duplicate tracker, so an invalid ID is never recorded as seen. Otherwise a second blank row would be mislabelled `duplicate_order_id`. The same NUL rule is part of `invalid_email`.
+- **`duplicate_order_id`:** tracked per import run in a temporary on-disk SQLite table. The first occurrence in the file claims the ID even if that row is later rejected for another reason, so any later row with the same ID is `duplicate_order_id`. IDs already in the database are counted as `skippedExisting`, not rejected.
+- **Defense in depth:** `historical_order_order_id_non_empty` (`CHECK (NOT (order_id = ''))`) stops any other write path from storing a blank ID. The application check is still the primary guard, because `bulk_create(ignore_conflicts=True)` only skips unique-key conflicts. A CHECK violation would raise `IntegrityError` and roll back the whole 5,000-row batch.

@@ -7,13 +7,14 @@ import json
 import threading
 import uuid
 
-from django.db import connections
+from django.db import IntegrityError, connections, transaction
 from django.test import Client
 import pytest
 
 from shop.models import CatalogueItem, Order, OrderLine, PaymentAttempt
 from shop.services.carts import create_cart, get_catalogue_item, upsert_cart_line
 from shop.services.errors import (
+    CartAlreadyCompletedError,
     EmptyCartError,
     HoldExpiredError,
     InsufficientStockError,
@@ -374,3 +375,49 @@ def test_service_validation_errors():
 
     with pytest.raises(NotFoundError):
         complete_payment(uuid.uuid4())
+
+
+@pytest.mark.django_db
+def test_completed_cart_cannot_be_checked_out_again():
+    """A checked-out cart cannot create another hold/order, while an expired hold can retry."""
+    # 1. Expired attempt still allows creating a new pending attempt on the same cart
+    retry_cart = create_cart()
+    upsert_cart_line(retry_cart.id, "bulb", 1)
+    expired_attempt = begin_payment(retry_cart.id, now=T0)
+    assert expire_holds(T0 + timedelta(minutes=15)) == 1
+    fresh_attempt = begin_payment(retry_cart.id, now=T0 + timedelta(minutes=16))
+    assert fresh_attempt.id != expired_attempt.id
+    assert fresh_attempt.status == PaymentAttempt.Status.PENDING
+    order = complete_payment(fresh_attempt.id)
+    assert get_catalogue_item("bulb").stock == 4
+
+    # 2. Second begin_payment on the completed cart is rejected without holding stock
+    with pytest.raises(CartAlreadyCompletedError) as exc_info:
+        begin_payment(retry_cart.id, now=T0 + timedelta(minutes=20))
+    assert exc_info.value.code == "cart_already_completed"
+    assert exc_info.value.status_code == 409
+    assert get_catalogue_item("bulb").stock == 4
+    assert Order.objects.count() == 1
+
+    # 3. HTTP endpoint also returns 409 cart_already_completed
+    client = Client(enforce_csrf_checks=True)
+    resp = client.post(
+        "/api/payments/begin/",
+        data=json.dumps({"cartId": str(retry_cart.id)}),
+        content_type="application/json",
+    )
+    assert resp.status_code == 409
+    assert resp.json() == {"error": "cart_already_completed"}
+    assert Order.objects.count() == 1
+    assert get_catalogue_item("bulb").stock == 4
+
+    # 4. DB partial unique index enforces single completed attempt per cart
+    with pytest.raises(IntegrityError):
+        with transaction.atomic():
+            PaymentAttempt.objects.create(
+                cart=retry_cart,
+                status=PaymentAttempt.Status.COMPLETED,
+                amount_cents=1200,
+                snapshot=fresh_attempt.snapshot,
+                hold_expires_at=T0 + timedelta(minutes=30),
+            )
