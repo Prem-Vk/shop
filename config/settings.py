@@ -93,6 +93,11 @@ TEMPLATES = [
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
+POSTGRES_LOCK_TIMEOUT_MS = int(os.environ.get("POSTGRES_LOCK_TIMEOUT_MS", "5000"))
+POSTGRES_STATEMENT_TIMEOUT_MS = int(
+    os.environ.get("POSTGRES_STATEMENT_TIMEOUT_MS", "15000")
+)
+
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
@@ -101,8 +106,15 @@ DATABASES = {
         "PASSWORD": os.environ.get("POSTGRES_PASSWORD", ""),
         "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
         "PORT": os.environ.get("POSTGRES_PORT", "5432"),
-        "CONN_MAX_AGE": int(os.environ.get("POSTGRES_CONN_MAX_AGE", "0")),
+        "CONN_MAX_AGE": int(os.environ.get("POSTGRES_CONN_MAX_AGE", "60")),
+        "CONN_HEALTH_CHECKS": _env_bool("POSTGRES_CONN_HEALTH_CHECKS", default=True),
         "ATOMIC_REQUESTS": False,
+        "OPTIONS": {
+            "options": (
+                f"-c lock_timeout={POSTGRES_LOCK_TIMEOUT_MS} "
+                f"-c statement_timeout={POSTGRES_STATEMENT_TIMEOUT_MS}"
+            ),
+        },
     }
 }
 
@@ -132,3 +144,43 @@ DATA_UPLOAD_MAX_MEMORY_SIZE = int(
 MODEL_ARTIFACTS_DIR = Path(
     os.environ.get("MODEL_ARTIFACTS_DIR", str(BASE_DIR / "artifacts"))
 ).resolve()
+
+# Structured console/stderr logging (ensures unhandled 500s are always logged when DEBUG=False)
+DJANGO_LOG_LEVEL = os.environ.get("DJANGO_LOG_LEVEL", "INFO").upper()
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "standard": {
+            "format": "%(asctime)s %(levelname)s [pid=%(process)d] %(name)s: %(message)s",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "stream": "ext://sys.stderr",
+            "formatter": "standard",
+        },
+    },
+    "root": {
+        "handlers": ["console"],
+        "level": DJANGO_LOG_LEVEL,
+    },
+    "loggers": {
+        "django.request": {
+            "handlers": ["console"],
+            "level": "ERROR",
+            "propagate": False,
+        },
+        "django.security": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+        "shop": {
+            "handlers": ["console"],
+            "level": DJANGO_LOG_LEVEL,
+            "propagate": False,
+        },
+    },
+}

@@ -6,7 +6,13 @@ import json
 
 from django.core.management.base import BaseCommand, CommandError
 
-from shop.ml.trainer import DEFAULT_MIN_AUC, TrainingError, train_return_model
+from shop.ml.trainer import (
+    DEFAULT_MAX_IN_MEMORY_ROWS,
+    DEFAULT_MIN_AUC,
+    DEFAULT_STREAM_BATCH_SIZE,
+    TrainingError,
+    train_return_model,
+)
 
 
 class Command(BaseCommand):
@@ -19,11 +25,30 @@ class Command(BaseCommand):
             default=DEFAULT_MIN_AUC,
             help=f"Minimum holdout ROC AUC required for activation (default: {DEFAULT_MIN_AUC}).",
         )
+        parser.add_argument(
+            "--batch-size",
+            type=int,
+            default=DEFAULT_STREAM_BATCH_SIZE,
+            help=f"Server-side cursor batch size (default: {DEFAULT_STREAM_BATCH_SIZE}).",
+        )
+        parser.add_argument(
+            "--max-in-memory-rows",
+            type=int,
+            default=DEFAULT_MAX_IN_MEMORY_ROWS,
+            help=(
+                "Switch to out-of-core streaming SGD Pipeline above this row count "
+                f"(default: {DEFAULT_MAX_IN_MEMORY_ROWS})."
+            ),
+        )
 
     def handle(self, *args, **options) -> None:
         min_auc = options["min_auc"]
         try:
-            result = train_return_model(min_auc=min_auc)
+            result = train_return_model(
+                min_auc=min_auc,
+                stream_batch_size=options["batch_size"],
+                max_in_memory_rows=options["max_in_memory_rows"],
+            )
         except TrainingError as exc:
             raise CommandError(str(exc)) from exc
 

@@ -23,6 +23,7 @@ from shop.services.errors import (
 )
 
 HOLD_DURATION = timedelta(minutes=15)
+DEFAULT_EXPIRE_BATCH_SIZE = 100
 
 
 def _normalize_utc_datetime(value: datetime, *, field_name: str = "now") -> datetime:
@@ -177,41 +178,57 @@ def complete_payment(attempt_id: uuid.UUID | str) -> Order:
         return order
 
 
-def expire_holds(now: datetime) -> int:
-    """Expire all pending payment holds with hold_expires_at <= now and restore stock.
+def expire_holds(
+    now: datetime,
+    *,
+    batch_size: int = DEFAULT_EXPIRE_BATCH_SIZE,
+) -> int:
+    """Expire pending payment holds with hold_expires_at <= now in bounded batches.
 
-    Lock order: PaymentAttempt (ordered by id) -> CatalogueItem (ordered by sku).
+    Each batch runs in its own short transaction so large expiry backlogs do not hold
+    unbounded locks or hit statement_timeout.
+    Lock order per batch: PaymentAttempt (ordered by id) -> CatalogueItem (ordered by sku).
     """
     effective_now = _normalize_utc_datetime(now, field_name="now")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise InvalidRequestError("'batch_size' must be a positive integer.")
 
-    with transaction.atomic():
-        attempts = list(
-            PaymentAttempt.objects.select_for_update(skip_locked=False)
-            .filter(
-                status=PaymentAttempt.Status.PENDING,
-                hold_expires_at__lte=effective_now,
+    total_expired = 0
+    while True:
+        with transaction.atomic():
+            attempts = list(
+                PaymentAttempt.objects.select_for_update(skip_locked=False)
+                .filter(
+                    status=PaymentAttempt.Status.PENDING,
+                    hold_expires_at__lte=effective_now,
+                )
+                .order_by("id")[:batch_size]
             )
-            .order_by("id")
-        )
-        if not attempts:
-            return 0
+            if not attempts:
+                break
 
-        restock_by_sku: dict[str, int] = defaultdict(int)
-        for attempt in attempts:
-            for line in attempt.snapshot:
-                restock_by_sku[line["sku"]] += int(line["qty"])
+            restock_by_sku: dict[str, int] = defaultdict(int)
+            for attempt in attempts:
+                for line in attempt.snapshot:
+                    restock_by_sku[line["sku"]] += int(line["qty"])
 
-        if restock_by_sku:
-            locked_items = list(
-                CatalogueItem.objects.select_for_update()
-                .filter(sku__in=sorted(restock_by_sku))
-                .order_by("sku")
-            )
-            for item in locked_items:
-                item.stock += restock_by_sku[item.sku]
-            CatalogueItem.objects.bulk_update(locked_items, ["stock"])
+            if restock_by_sku:
+                locked_items = list(
+                    CatalogueItem.objects.select_for_update()
+                    .filter(sku__in=sorted(restock_by_sku))
+                    .order_by("sku")
+                )
+                for item in locked_items:
+                    item.stock += restock_by_sku[item.sku]
+                CatalogueItem.objects.bulk_update(locked_items, ["stock"])
 
-        PaymentAttempt.objects.filter(
-            id__in=[attempt.id for attempt in attempts]
-        ).update(status=PaymentAttempt.Status.EXPIRED)
-        return len(attempts)
+            PaymentAttempt.objects.filter(
+                id__in=[attempt.id for attempt in attempts]
+            ).update(status=PaymentAttempt.Status.EXPIRED)
+            batch_count = len(attempts)
+            total_expired += batch_count
+
+        if batch_count < batch_size:
+            break
+
+    return total_expired

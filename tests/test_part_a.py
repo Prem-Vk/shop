@@ -421,3 +421,87 @@ def test_completed_cart_cannot_be_checked_out_again():
                 snapshot=fresh_attempt.snapshot,
                 hold_expires_at=T0 + timedelta(minutes=30),
             )
+
+
+@pytest.mark.django_db
+def test_expire_holds_processes_in_bounded_batches():
+    """expire_holds expires all eligible holds across multiple small transactions and restores stock."""
+    CatalogueItem.objects.filter(sku="lamp").update(stock=10)
+    attempts = []
+    for _ in range(5):
+        cart = create_cart()
+        upsert_cart_line(cart.id, "lamp", 1)
+        attempts.append(begin_payment(cart.id, now=T0))
+
+    assert get_catalogue_item("lamp").stock == 5
+
+    expired = expire_holds(T0 + timedelta(minutes=15), batch_size=2)
+    assert expired == 5
+    assert get_catalogue_item("lamp").stock == 10
+    assert PaymentAttempt.objects.filter(status=PaymentAttempt.Status.EXPIRED).count() == 5
+    assert expire_holds(T0 + timedelta(minutes=20), batch_size=2) == 0
+
+
+@pytest.mark.django_db
+def test_postgres_timeouts_pooling_and_500_logging_config(settings):
+    """Verify Postgres lock/statement timeouts, CONN_MAX_AGE/health checks, and 500 logging."""
+    import logging
+    from django.db import connection
+
+    assert settings.DATABASES["default"]["CONN_MAX_AGE"] == 60
+    assert settings.DATABASES["default"]["CONN_HEALTH_CHECKS"] is True
+
+    with connection.cursor() as cursor:
+        cursor.execute("SHOW lock_timeout")
+        lock_timeout = cursor.fetchone()[0]
+        cursor.execute("SHOW statement_timeout")
+        stmt_timeout = cursor.fetchone()[0]
+    assert lock_timeout != "0"
+    assert stmt_timeout != "0"
+
+    # django.request logs ERROR to console handler without DEBUG-only filter
+    req_logger_cfg = settings.LOGGING["loggers"]["django.request"]
+    assert req_logger_cfg["level"] == "ERROR"
+    assert "console" in req_logger_cfg["handlers"]
+    console_cfg = settings.LOGGING["handlers"]["console"]
+    assert "require_debug_true" not in console_cfg.get("filters", [])
+
+    req_logger = logging.getLogger("django.request")
+    assert req_logger.isEnabledFor(logging.ERROR)
+
+
+@pytest.mark.django_db(transaction=True, serialized_rollback=True)
+def test_lock_timeout_aborts_blocked_checkout_promptly():
+    """A stuck transaction holding a Cart lock causes a competing begin_payment to fail fast."""
+    from django.db import OperationalError, connection
+
+    cart = create_cart()
+    upsert_cart_line(cart.id, "lamp", 1)
+
+    locked_event = threading.Event()
+    release_event = threading.Event()
+
+    def holder() -> None:
+        try:
+            connections.close_all()
+            with transaction.atomic():
+                from shop.models import Cart
+
+                list(Cart.objects.select_for_update().filter(id=cart.id))
+                locked_event.set()
+                release_event.wait(timeout=5)
+        finally:
+            connections.close_all()
+
+    t = threading.Thread(target=holder)
+    t.start()
+    try:
+        assert locked_event.wait(timeout=5)
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("SET LOCAL lock_timeout = '100ms'")
+            with pytest.raises(OperationalError):
+                begin_payment(cart.id, now=T0)
+    finally:
+        release_event.set()
+        t.join(timeout=10)

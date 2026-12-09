@@ -475,3 +475,84 @@ def test_concurrent_first_ever_trainings_serialize_without_crashing(tmp_path: Pa
     assert versions[0] != versions[1]
     assert ModelVersion.objects.count() == 2
     assert ModelVersion.objects.filter(is_active=True).count() == 1
+
+
+@pytest.mark.django_db
+def test_streaming_training_and_pipeline_bundle_metadata_validation(tmp_path: Path):
+    """Verify SQL-windowed streaming training, out-of-core Pipeline, and artifact schema/version validation."""
+    import joblib
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import Pipeline
+
+    from shop.ml.loader import LoadedModelArtifact
+
+    import_order_history(ORDER_HISTORY_CSV, rejects_path=tmp_path / "rej.csv")
+    artifacts_dir = tmp_path / "artifacts"
+
+    # 1. Standard path persists versioned bundle with Pipeline + feature schema + library versions
+    res_mem = train_return_model(min_auc=0.60, artifacts_dir=artifacts_dir, stream_batch_size=30)
+    assert res_mem.activated is True
+    raw_bundle = joblib.load(res_mem.model_version.artifact_path)
+    assert raw_bundle["format_version"] == 1
+    assert isinstance(raw_bundle["pipeline"], Pipeline)
+    assert raw_bundle["feature_names"] == list(FEATURE_NAMES)
+    assert set(raw_bundle["library_versions"].keys()) == {
+        "python",
+        "scikit_learn",
+        "numpy",
+        "joblib",
+    }
+
+    loaded = load_model_for_version(res_mem.model_version, artifacts_dir=artifacts_dir)
+    assert isinstance(loaded, LoadedModelArtifact)
+    assert loaded.feature_names == FEATURE_NAMES
+
+    # 2. Out-of-core streaming path (triggered when total_rows > max_in_memory_rows) fits & serves Pipeline
+    res_stream = train_return_model(
+        min_auc=0.0,
+        artifacts_dir=artifacts_dir,
+        stream_batch_size=25,
+        max_in_memory_rows=50,
+    )
+    assert res_stream.activated is True
+    stream_bundle = joblib.load(res_stream.model_version.artifact_path)
+    assert isinstance(stream_bundle["pipeline"], Pipeline)
+    assert list(stream_bundle["pipeline"].named_steps.keys()) == ["scaler", "classifier"]
+    assert stream_bundle["feature_names"] == list(FEATURE_NAMES)
+
+    client = Client(enforce_csrf_checks=True)
+    pred_resp = client.post(
+        "/api/predictions/return-risk",
+        data=json.dumps(
+            {
+                "email": "jon@example.com",
+                "sku": "stool",
+                "extraCode": "cushion",
+                "channel": "app",
+                "createdAt": "2026-07-01T18:00:00Z",
+            }
+        ),
+        content_type="application/json",
+    )
+    assert pred_resp.status_code == 200
+    assert pred_resp.json()["modelVersion"] == res_stream.model_version.version
+
+    # 3. Loader rejects bare estimators, feature schema drift, missing metadata, and incompatible major versions
+    bad_artifacts = [
+        ("bare", LogisticRegression()),
+        ("bad_schema", {**raw_bundle, "feature_names": ["wrong_col"]}),
+        ("missing_libs", {k: v for k, v in raw_bundle.items() if k != "library_versions"}),
+        (
+            "bad_major",
+            {
+                **raw_bundle,
+                "library_versions": {**raw_bundle["library_versions"], "scikit_learn": "99.0.0"},
+            },
+        ),
+    ]
+    for slug, payload in bad_artifacts:
+        bad_path = artifacts_dir / f"bad_{slug}.joblib"
+        joblib.dump(payload, bad_path)
+        mv = ModelVersion(version=f"v-{slug}", metrics={}, artifact_path=str(bad_path), is_active=False)
+        with pytest.raises(ModelLoadError):
+            load_model_for_version(mv, artifacts_dir=artifacts_dir)
